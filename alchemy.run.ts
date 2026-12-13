@@ -381,6 +381,10 @@ export default Alchemy.Stack(
     const resources = makeResources(stage);
     const prodHyperdrive = prod ? makeHyperdrive() : undefined;
 
+    // Cross-script bindings cannot infer a deployed workflow's name from the host's state.
+    const workflowName = (name: string) => (prod ? name : `${name}-${stage}`);
+    const auditWorkflowName = workflowName("site-audit-workflow");
+
     // Aux worker: the site-audit engine (src/audit-worker.ts) — the
     // SiteAuditWorkflow orchestrator and the per-audit AuditScratchpad DO.
     // Its memory spikes (multi-MB Lighthouse payloads, in-flight HTML
@@ -427,14 +431,10 @@ export default Alchemy.Stack(
         AUDIT_SCRATCHPAD: Cloudflare.DurableObject("AUDIT_SCRATCHPAD", {
           className: "AuditScratchpad",
         }),
-        // The name must stay in exact sync with wrangler.jsonc's
-        // "site-audit-workflow" entry (and the app env mapping below): the
-        // alchemy resource id IS this name, so a drift orphans the live
-        // registration and deletes it instead of repointing it.
-        SITE_AUDIT_WORKFLOW: Cloudflare.Workflow(
-          prod ? "site-audit-workflow" : `site-audit-workflow-${stage}`,
-          { className: "SiteAuditWorkflow" },
-        ),
+        SITE_AUDIT_WORKFLOW: Cloudflare.Workflow(auditWorkflowName, {
+          workflowName: auditWorkflowName,
+          className: "SiteAuditWorkflow",
+        }),
       },
     }).pipe(Alchemy.RemovalPolicy.retain(prod));
 
@@ -523,18 +523,19 @@ export default Alchemy.Stack(
         // cross-script to the audit worker's workflow instead of
         // registering a class of this worker.
         ...Object.fromEntries(
-          wrangler.workflows.map((workflow) => [
-            workflow.binding,
-            Cloudflare.Workflow(
-              prod ? workflow.name : `${workflow.name}-${stage}`,
-              {
+          wrangler.workflows.map((workflow) => {
+            const name = workflowName(workflow.name);
+            return [
+              workflow.binding,
+              Cloudflare.Workflow(name, {
                 className: workflow.class_name,
+                workflowName: workflow.script_name ? name : undefined,
                 scriptName: workflow.script_name
                   ? auditWorker.workerName
                   : undefined,
-              },
-            ),
-          ]),
+              }),
+            ];
+          }),
         ),
       },
     }).pipe(
