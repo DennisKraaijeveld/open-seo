@@ -36,11 +36,15 @@ pnpm install
 ## 2) Log in to Cloudflare (once)
 
 ```bash
-pnpm alchemy login                # answer yes to "Customize OAuth scopes?" and enable access:write
-pnpm alchemy cloudflare bootstrap # deploys alchemy's state-store Worker to your account
+pnpm alchemy profile edit --add cloudflare
+pnpm alchemy state bootstrap --backend cloudflare --name open-seo-alchemy-state
 ```
 
-Already logged in from before without the `access:write` scope? Run `pnpm alchemy login --configure` — a plain repeat login doesn't re-ask about scopes.
+Choose OAuth and enable `access:write` if Alchemy will manage Cloudflare Access. For an existing profile, use `pnpm alchemy profile edit --reconfigure cloudflare` to change scopes.
+
+**Upgrading an existing installation** — Before deploying, copy your `open-seo/selfhost` state and stack output from the previous store into `open-seo-alchemy-state`. Keep the old copy for recovery. Bootstrapping an empty store does not import existing resources. Build with `pnpm exec vite build --mode selfhost` and run `pnpm alchemy plan --env-file .env.selfhost --stage selfhost`. Stop if it proposes creating or replacing resources you already use.
+
+On the first deployment, Alchemy copies the applied D1 filenames from `d1_migrations` to `__alchemy_migrations`. Keep using Alchemy for subsequent migrations on this database. The old table no longer tracks new files.
 
 ## 3) Create `.env.selfhost`
 
