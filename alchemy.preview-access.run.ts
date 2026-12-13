@@ -1,5 +1,5 @@
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import {
   emailAccessGate,
@@ -22,7 +22,7 @@ export default Alchemy.Stack(
   "open-seo-preview-access",
   {
     providers: Cloudflare.providers(),
-    state: Cloudflare.state(),
+    state: Cloudflare.state({ workerName: "open-seo-alchemy-state" }),
   },
   Effect.gen(function* () {
     const subdomain = yield* readWorkersSubdomain({ required: true });

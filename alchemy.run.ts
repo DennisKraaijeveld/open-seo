@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as CfWorkers from "@distilled.cloud/cloudflare/workers";
 import * as ZeroTrust from "@distilled.cloud/cloudflare/zero-trust";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import { Redacted } from "effect";
+import { sortBy } from "remeda";
 import { unstable_readConfig } from "wrangler";
 import { z } from "zod";
 import {
@@ -79,6 +82,22 @@ const PROD_NAMES = {
   hyperdrive: "openseo",
 } as const;
 
+// Keep Drizzle's v0 journal for generation. Alchemy reads Wrangler's flat
+// SQL history, with exactly the original filenames and bytes. A new file
+// list gets a new directory so a removed file cannot survive a rebuild.
+const stageD1Migrations = () => {
+  const files = sortBy(
+    readdirSync("drizzle").filter((file) => file.endsWith(".sql")),
+    (file) => file,
+  );
+  if (!files.length) throw new Error("Missing D1 migration files");
+  const key = createHash("sha256").update(JSON.stringify(files)).digest("hex");
+  const dir = `.alchemy/d1/${key}`;
+  mkdirSync(dir, { recursive: true });
+  for (const file of files) copyFileSync(`drizzle/${file}`, `${dir}/${file}`);
+  return dir;
+};
+
 const makeResources = (stage: string) => {
   const prod = stage === HOSTED_PROD_STAGE;
   // Prod adopts the LIVE resources; retain makes `alchemy destroy --stage
@@ -88,10 +107,9 @@ const makeResources = (stage: string) => {
   return {
     DB: Cloudflare.D1.Database("DB", {
       name: prod ? PROD_NAMES.d1 : `open-seo-db-${stage}`,
-      // drizzle-generated SQL migrations; tracked in the same
-      // wrangler-compatible table prod already uses.
-      migrationsDir: "drizzle",
-      migrationsTable: "d1_migrations",
+      // Copy Wrangler's existing history on first deploy. Explicitly override
+      // the old table name persisted in state to avoid rebuilding it in place.
+      migrations: { dir: stageD1Migrations(), table: "__alchemy_migrations" },
     }).pipe(keep),
     R2: Cloudflare.R2.Bucket("R2", {
       name: prod ? PROD_NAMES.r2 : `open-seo-r2-${stage}`,
@@ -129,11 +147,11 @@ const makeHyperdrive = () =>
   Cloudflare.Hyperdrive.Connection("HYPERDRIVE", {
     name: PROD_NAMES.hyperdrive,
     origin: Config.all([
-      Config.string("HYPERDRIVE_ORIGIN_HOST"),
-      Config.string("HYPERDRIVE_ORIGIN_PORT").pipe(Config.withDefault("5432")),
-      Config.string("HYPERDRIVE_ORIGIN_DATABASE"),
-      Config.string("HYPERDRIVE_ORIGIN_USER"),
-      Config.redacted("HYPERDRIVE_ORIGIN_PASSWORD"),
+      Config.String("HYPERDRIVE_ORIGIN_HOST"),
+      Config.String("HYPERDRIVE_ORIGIN_PORT").pipe(Config.withDefault("5432")),
+      Config.String("HYPERDRIVE_ORIGIN_DATABASE"),
+      Config.String("HYPERDRIVE_ORIGIN_USER"),
+      Config.Redacted("HYPERDRIVE_ORIGIN_PASSWORD"),
     ]).pipe(
       Config.map(([host, port, database, user, password]) => ({
         scheme: "postgres" as const,
@@ -150,16 +168,16 @@ const makeHyperdrive = () =>
   }).pipe(Alchemy.RemovalPolicy.retain());
 
 const optionalVar = (name: string) =>
-  Config.string(name).pipe(
+  Config.String(name).pipe(
     Config.withDefault(""),
     Config.map((value) => value.trim()),
   );
 
 const optionalSecret = (name: string) =>
-  Config.redacted(name).pipe(Config.withDefault(Redacted.make("")));
+  Config.Redacted(name).pipe(Config.withDefault(Redacted.make("")));
 
 const accessScopeHint =
-  " (if this is a permissions error, re-run `pnpm alchemy login --configure`, answer yes to “Customize OAuth scopes?”, and select access:write alongside the defaults)";
+  " (if this is a permissions error, re-run `pnpm alchemy profile edit --reconfigure cloudflare`, answer yes to “Customize OAuth scopes?”, and select access:write alongside the defaults)";
 
 /**
  * Self-host auth (AUTH_MODE=cloudflare_access): derive the Access values
@@ -182,7 +200,7 @@ const resolveSelfHostAccess = (
     if (!provision || (teamDomain && policyAud)) {
       return { teamDomain, policyAud };
     }
-    const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
+    const { accountId } = yield* Cloudflare.CloudflareEnvironment.current;
 
     // The workers.dev subdomain names both the Access application's hostname
     // (which must exist before the Worker resource does) and an auto-created
@@ -259,13 +277,13 @@ const resolveSelfHostAccess = (
   });
 
 // Secrets/vars resolve from the env file passed to `alchemy deploy`
-// (`Config.redacted` → Cloudflare `secret_text`, `Config.string` → plaintext
+// (`Config.Redacted` → Cloudflare `secret_text`, `Config.String` → plaintext
 // var). NOTE: the alchemy CLI loads `--env-file` into the Config environment,
 // NOT into process.env — a process.env read here silently yields "".
 const dataEnv = {
   // AUTH_MODE, DATABASE_PROVIDER, BETTER_AUTH_URL, TEAM_DOMAIN, and
   // POLICY_AUD are stage-dependent and set in the stack body below.
-  DATAFORSEO_API_KEY: Config.redacted("DATAFORSEO_API_KEY"),
+  DATAFORSEO_API_KEY: Config.Redacted("DATAFORSEO_API_KEY"),
   BYPASS_EMAIL_VERIFICATION: optionalVar("BYPASS_EMAIL_VERIFICATION"),
   BETTER_AUTH_SECRET: optionalSecret("BETTER_AUTH_SECRET"),
   GOOGLE_CLIENT_ID: optionalVar("GOOGLE_CLIENT_ID"),
@@ -299,10 +317,8 @@ export default Alchemy.Stack(
   "open-seo",
   {
     providers: Cloudflare.providers(),
-    // Durable state in the Cloudflare state store (an `alchemy-state-store`
-    // Worker on this account; one-time `pnpm alchemy cloudflare bootstrap`).
-    // CI fetches its auth token from the account Secrets Store each run.
-    state: Cloudflare.state(),
+    // Keep deploy state separate from other apps in this Cloudflare account.
+    state: Cloudflare.state({ workerName: "open-seo-alchemy-state" }),
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage;
@@ -310,7 +326,7 @@ export default Alchemy.Stack(
     // Fail closed: an unset AUTH_MODE gets the Access-gated mode (matching the
     // app's own default in src/lib/auth-mode.ts), never public hosted signup.
     // hosted/local_noauth must be set explicitly.
-    const authMode = yield* Config.string("AUTH_MODE").pipe(
+    const authMode = yield* Config.String("AUTH_MODE").pipe(
       Config.withDefault("cloudflare_access"),
     );
     const databaseProvider = yield* optionalVar("DATABASE_PROVIDER");
@@ -375,7 +391,7 @@ export default Alchemy.Stack(
       name: `${workerName(stage)}-audit`,
       main: "./dist/open_seo_audit/index.js",
       bundle: false,
-      url: false,
+      workersDev: { enabled: false, previewsEnabled: false },
       compatibility: {
         date: wrangler.compatibility_date,
         flags: wrangler.compatibility_flags,
@@ -426,12 +442,10 @@ export default Alchemy.Stack(
       name: workerName(stage),
       // A self-hosted custom domain uses a hand-managed Access application.
       // Disable workers.dev so it cannot become a second, ungated entrypoint.
-      ...(selfhostDomain ? { url: false } : {}),
+      workersDev: { enabled: !selfhostDomain, previewsEnabled: false },
       domain: prod
-        ? ["app.openseo.so", "www.app.openseo.so"]
-        : selfhostDomain
-          ? [selfhostDomain]
-          : undefined,
+        ? { name: "app.openseo.so", aliases: ["www.app.openseo.so"] }
+        : selfhostDomain || undefined,
       // Prebuilt worker from `vite build` (@cloudflare/vite-plugin). The entry
       // exports the DO + WorkflowEntrypoint classes (re-exported by
       // src/server.ts), which `bundle: false` requires. Sibling chunks under

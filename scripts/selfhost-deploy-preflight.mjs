@@ -72,14 +72,22 @@ if (!process.env.CLOUDFLARE_API_TOKEN) {
   let cloudflare;
   try {
     cloudflare = JSON.parse(
-      readFileSync(path.join(homedir(), ".alchemy", "profiles.json"), "utf8"),
-    ).profiles?.[profileName]?.Cloudflare;
+      readFileSync(
+        path.join(
+          process.env.ALCHEMY_HOME || path.join(homedir(), ".alchemy"),
+          "profiles",
+          profileName,
+          "cloudflare.json",
+        ),
+        "utf8",
+      ),
+    ).values;
   } catch {
     cloudflare = undefined;
   }
   if (!cloudflare) {
     fail(
-      `No Cloudflare login found (alchemy profile "${profileName}") — run ${cmd("pnpm alchemy login")}`,
+      `No Cloudflare login found (alchemy profile "${profileName}") — run ${cmd("pnpm alchemy profile edit --add cloudflare")}`,
       `first (answer yes to "Customize OAuth scopes?" and enable ${em("access:write")}).`,
     );
   }
@@ -93,7 +101,7 @@ if (!process.env.CLOUDFLARE_API_TOKEN) {
       `Your Cloudflare login is missing the ${em("access:write")} scope, which the deploy needs`,
       "to provision the Cloudflare Access login gate. Log in again with the scope enabled:",
       "",
-      `  ${cmd("pnpm alchemy login --configure")}`,
+      `  ${cmd("pnpm alchemy profile edit --reconfigure cloudflare")}`,
       "",
       `When asked "Customize OAuth scopes?", answer yes, then select ${em("access:write")}`,
       "(space to toggle, enter to confirm — keep the preselected defaults).",
